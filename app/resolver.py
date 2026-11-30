@@ -386,7 +386,24 @@ def _already_downloaded_ids(target_dir: str) -> set[str]:
     return ids
 
 
-def _build_today_options(url: str, finished_files: list[str]) -> tuple[str, dict[str, Any]]:
+def _build_today_options(
+    url: str,
+    finished_files: list[str],
+    outcomes: Optional[list[dict[str, Any]]] = None,
+    on_outcome=None,
+) -> tuple[str, dict[str, Any]]:
+    outcomes = outcomes if outcomes is not None else []
+
+    def _record_outcome(outcome: dict[str, Any]) -> None:
+        outcomes.append(outcome)
+        last_status[outcome["video_id"]] = outcome["status"]
+        if on_outcome is not None:
+            on_outcome(dict(outcome))
+
+    last_status: dict[str, str] = {}
+    completed_video_id: Optional[str] = None
+    last_video_channel: Optional[str] = None
+    active_video_id: Optional[str] = None
     target_dir, outtmpl = _get_today_download_target(url)
     since = _local_midnight_timestamp()
 
@@ -395,18 +412,92 @@ def _build_today_options(url: str, finished_files: list[str]) -> tuple[str, dict
     base_filter = match_filter_func(f"timestamp >=? {since}")
 
     def _skip_existing(info: dict[str, Any], incomplete: bool = False) -> Optional[str]:
+        nonlocal active_video_id
+        active_video_id = None
         # First apply the timestamp filter (may raise RejectedVideoReached for old videos)
         result = base_filter(info, incomplete=incomplete)
         if result is not None:
+            if info.get("id"):
+                _record_outcome({
+                    "video_id": str(info["id"]), "title": info.get("title"),
+                    "channel": info.get("channel") or info.get("uploader"),
+                    "status": "skipped_old", "reason": str(result),
+                })
             return result  # rejected by timestamp
         vid_id = info.get("id", "")
         if vid_id and vid_id in existing_ids:
             log.info(f"Skipping already-downloaded video: {vid_id}")
+            _record_outcome({
+                "video_id": str(vid_id), "title": info.get("title"),
+                "channel": info.get("channel") or info.get("uploader"),
+                "status": "already_downloaded", "reason": "File already exists on disk",
+            })
             return f"Already downloaded (id={vid_id}), skipping"
+        if vid_id:
+            active_video_id = str(vid_id)
+            _record_outcome({
+                "video_id": str(vid_id), "title": info.get("title"),
+                "channel": info.get("channel") or info.get("uploader"),
+                "status": "in_progress",
+            })
         return None
+
+    def _track_progress(data: dict[str, Any]) -> None:
+        nonlocal completed_video_id, last_video_channel
+        info = data.get("info_dict") or {}
+        video_id = info.get("id")
+        if not video_id:
+            return
+        status = data.get("status")
+        if status not in ("downloading", "finished", "error"):
+            return
+        outcome = {
+            "video_id": str(video_id),
+            "title": info.get("title"),
+            "channel": info.get("channel") or info.get("uploader"),
+            "status": {"downloading": "in_progress", "finished": "downloaded", "error": "failed"}[status],
+            "download_path": data.get("filename"),
+        }
+        last_video_channel = info.get("channel") or info.get("uploader") or last_video_channel
+        if status == "error":
+            outcome["reason"] = str(data.get("error") or "Download failed")
+        elif status == "finished":
+            completed_video_id = str(video_id)
+        if last_status.get(str(video_id)) == outcome["status"] and outcome["status"] != "failed":
+            return  # progress hooks can fire repeatedly while bytes are downloading
+        _record_outcome(outcome)
+
+    class _DownloadLogger:
+        def debug(self, message: str) -> None:
+            log.debug("yt-dlp: %s", message)
+
+        def warning(self, message: str) -> None:
+            log.warning("yt-dlp: %s", message)
+
+        def error(self, message: str) -> None:
+            log.error("yt-dlp: %s", message)
+            if active_video_id:
+                _record_outcome({
+                    "video_id": active_video_id,
+                    "status": "failed",
+                    "reason": str(message),
+                })
+
+    def _track_final_file(filepath: str) -> None:
+        nonlocal active_video_id
+        finished_files.append(filepath)
+        if completed_video_id:
+            _record_outcome({
+                "video_id": completed_video_id,
+                "channel": last_video_channel,
+                "status": "downloaded",
+                "download_path": filepath,
+            })
+            active_video_id = None
 
     opts = {
         "quiet": True,
+        "logger": _DownloadLogger(),
         "noplaylist": False,  # we WANT the channel's videos
         # `>=?` lets incomplete/flat entries pass until full timestamp is fetched
         "match_filter": _skip_existing,
@@ -414,16 +505,19 @@ def _build_today_options(url: str, finished_files: list[str]) -> tuple[str, dict
         "lazy_playlist": True,   # don't load the whole channel first
         "ignoreerrors": True,    # skip private/broken videos
         "format_sort": list(sort_opts[0]),
-        "outtmpl": outtmpl,
+        # Truncate by UTF-8 byte length to stay below common 255-byte filename limits.
+        "outtmpl": outtmpl.replace("%(title)s", "%(title).150B"),
         # called once per video with the final file path (after merging)
-        "post_hooks": [finished_files.append],
+        "post_hooks": [_track_final_file],
+        "progress_hooks": [_track_progress],
     }
     return target_dir, opts
 
 
-def _extract_today_sync(url: str) -> tuple[str, list[str]]:
+def _extract_today_sync(url: str, on_outcome=None) -> tuple[str, list[str], list[dict[str, Any]]]:
     finished_files: list[str] = []
-    target_dir, opts = _build_today_options(url, finished_files)
+    outcomes: list[dict[str, Any]] = []
+    target_dir, opts = _build_today_options(url, finished_files, outcomes, on_outcome)
     with YoutubeDL(opts) as ytdl:
         try:
             ytdl.extract_info(url, download=True)
@@ -431,12 +525,23 @@ def _extract_today_sync(url: str) -> tuple[str, list[str]]:
             # With break_on_reject enabled, the first video older than today
             # ends the channel scan. That's expected, not a failed download.
             pass
+        except DownloadError as exc:
+            # Preserve per-video IDs already observed by progress hooks and
+            # make their interrupted attempts visible to the scheduler.
+            reason = str(exc)
+            current_by_id = {outcome["video_id"]: outcome for outcome in outcomes}
+            for outcome in current_by_id.values():
+                if outcome["status"] == "in_progress":
+                    outcome.update({"status": "failed", "reason": reason})
+                    if on_outcome is not None:
+                        on_outcome(dict(outcome))
+            log.error("Today's video extraction failed for %s: %s", url, reason)
     if finished_files:
         target_dir = os.path.dirname(finished_files[0])
-    return target_dir, finished_files
+    return target_dir, finished_files, outcomes
 
 
-async def downloadTodayVideos(query: Mapping[str, str]) -> dict[str, Any]:
+async def downloadTodayVideos(query: Mapping[str, str], on_outcome=None) -> dict[str, Any]:
     """Download all of today's uploads (after local midnight) into download/<channel>_<date>."""
     rid = random.getrandbits(16)
     raw_url = query.get("url") or query.get("u")
@@ -452,12 +557,9 @@ async def downloadTodayVideos(query: Mapping[str, str]) -> dict[str, Any]:
     await _wait_for_pool_slot(rid)
     pool.add()
     try:
-        target_dir, files = await asyncio.to_thread(_extract_today_sync, url)
-    except DownloadError as e:
-        log.error(str(e))
-        raise Error400BadRequest
+        target_dir, files, outcomes = await asyncio.to_thread(_extract_today_sync, url, on_outcome)
     finally:
         pool.remove()
 
     log.info(f"[{rid}] Downloaded {len(files)} video(s) from today into {target_dir}")
-    return {"url": url, "download_dir": target_dir, "count": len(files), "files": files}
+    return {"url": url, "download_dir": target_dir, "count": len(files), "files": files, "outcomes": outcomes}

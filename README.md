@@ -17,6 +17,16 @@ Or run directly from the CLI:
 python3 download.py "<URL1>" "<URL2>" "<URL3>" "<URL4>" "<URL5>"
 ```
 
+### Scheduled download history (MySQL)
+
+When the scheduler is enabled, Vroxy uses SQLAlchemy to create a `videos` table in the configured MySQL database and stores video IDs, titles, source URLs, download paths, enum status, skip reasons, and an `is_active` flag (true by default). `created_at` and `last_attempt_at` are stored in UTC; the `/videos` endpoint marks returned UTC timestamps with `Z`. Configure `VROXY_MYSQL_HOST`, `VROXY_MYSQL_PORT`, `VROXY_MYSQL_DATABASE`, `VROXY_MYSQL_USER`, and `VROXY_MYSQL_PASSWORD`. The database must already exist and the configured user needs permission to create tables and insert/update rows and apply additive schema changes.
+
+Database code is separated by responsibility: `app/database.py` owns the engine lifecycle and schema initialization, `app/models.py` defines the table and status enum, and `app/video_repository.py` handles record queries. The scheduler job depends on a small repository interface so downloader or persistence implementations can be substituted independently.
+
+Install dependencies with `python -m pip install -r requirements.txt`. The aiohttp requirement is kept current so pip can select compatible `frozenlist`, `multidict`, and `yarl` releases for newer Python versions.
+
+Read the latest records from `GET /videos?limit=100`. Status values are `in_progress`, `downloaded`, `failed`, `already_downloaded`, `skipped_old`, and `skipped_unavailable`.
+
 ### Optional parameters
 - `f`: Specific format id for the given url that is desired. This is something that is looked up ahead of time via manually checking --list-formats in ytdl.
 - `s`: Custom sort order for ytdl to determine what it thinks is 'best'. Sort order options can be found [Here](https://github.com/yt-dlp/yt-dlp/blob/release/README.md#sorting-formats)

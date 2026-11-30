@@ -9,6 +9,8 @@ from app.middleware import makeTokenAuthzMiddleware
 from app.resolver import downloadVideos, get_download_dir, resolveUrl, downloadTodayVideos
 from app.scheduler import IntervalScheduler
 from app.jobs.download_today_job import make_download_today_job_from_config
+from app.database import Database
+from app.video_repository import VideoRepository
 from app.exceptions import (
     Error400BadRequest,
     Error403Forbidden,
@@ -128,6 +130,18 @@ class SchedulerRunNow(web.View):
         return web.json_response({"status": "triggered"})
 
 
+@routes.view("/videos")
+class VideoRecords(web.View):
+    async def get(self):
+        if _video_repository is None:
+            return web.Response(status=503, text="Video database is not connected")
+        try:
+            limit = min(500, max(1, int(self.request.query.get("limit", "100"))))
+        except ValueError:
+            return web.Response(status=400, text="limit must be an integer")
+        return web.json_response({"videos": await _video_repository.list_videos(limit)})
+
+
 
 
 @routes.view("/")
@@ -173,10 +187,12 @@ app.on_response_prepare.append(strip_headers)
 # ------------------------------------------------------------------
 
 _scheduler: IntervalScheduler | None = None
+_video_repository: VideoRepository | None = None
+_database: Database | None = None
 
 
 async def _on_startup(application: web.Application) -> None:
-    global _scheduler
+    global _scheduler, _video_repository, _database
     enabled = config.getboolean("scheduler", "enabled", fallback=False)
     if not enabled:
         log.info("Scheduler disabled (set [scheduler] enabled=true in settings.ini to enable)")
@@ -187,6 +203,11 @@ async def _on_startup(application: web.Application) -> None:
         log.warning("Scheduler enabled but no channels configured — skipping")
         return
 
+    _database = Database()
+    await _database.connect()
+    _video_repository = VideoRepository(_database)
+    job = make_download_today_job_from_config(config, _video_repository)
+
     interval_hours = config.getfloat("scheduler", "interval_hours", fallback=1.0)
     interval_seconds = max(60, int(interval_hours * 3600))
     _scheduler = IntervalScheduler(job_fn=job, interval_seconds=interval_seconds)
@@ -196,6 +217,8 @@ async def _on_startup(application: web.Application) -> None:
 async def _on_shutdown(application: web.Application) -> None:
     if _scheduler:
         await _scheduler.stop()
+    if _database:
+        await _database.close()
 
 
 app.on_startup.append(_on_startup)

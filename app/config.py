@@ -23,6 +23,13 @@ config["scheduler"] = {
     # Newline-separated channel URLs to poll; leave empty to disable
     "channels": os.getenv("VROXY_SCHEDULER_CHANNELS", ""),
 }
+config["mysql"] = {
+    "host": os.getenv("VROXY_MYSQL_HOST", "127.0.0.1"),
+    "port": os.getenv("VROXY_MYSQL_PORT", "3306"),
+    "database": os.getenv("VROXY_MYSQL_DATABASE", "vroxy"),
+    "user": os.getenv("VROXY_MYSQL_USER", "root"),
+    "password": os.getenv("VROXY_MYSQL_PASSWORD", "root"),
+}
 settings_file = path.join(os.getcwd(), "settings.ini")
 if path.isfile(settings_file):
     config.read(settings_file)
