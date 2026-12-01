@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import logging as log
 import asyncio
+import hashlib
+import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, Protocol
 from urllib.parse import quote, urlparse
@@ -25,6 +27,9 @@ from app.resolver import downloadTodayVideos
 
 class VideoRecordStore(Protocol):
     async def save_many(self, records: list[Mapping[str, Any]]) -> None: ...
+    async def claim(self, resource_key: str, owner: str, lease_seconds: int) -> bool: ...
+    async def renew(self, owner: str, lease_seconds: int) -> None: ...
+    async def release(self, resource_key: str, owner: str) -> None: ...
 
 
 DownloadToday = Callable[..., Awaitable[dict[str, Any]]]
@@ -49,23 +54,35 @@ class DownloadTodayJob:
         channel_urls: Sequence[str],
         repository: VideoRecordStore | None = None,
         downloader: DownloadToday = downloadTodayVideos,
+        channel_concurrency: int = 2,
+        lease_seconds: int = 300,
+        max_retries: int = 2,
+        retry_backoff_seconds: int = 15,
     ) -> None:
         if not channel_urls:
             raise ValueError("DownloadTodayJob requires at least one channel URL")
         self._channels = list(channel_urls)
         self._repository = repository
         self._downloader = downloader
+        self._channel_concurrency = max(1, channel_concurrency)
+        self._lease_seconds = max(30, lease_seconds)
+        self._max_retries = max(0, max_retries)
+        self._retry_backoff_seconds = max(1, retry_backoff_seconds)
 
     # ------------------------------------------------------------------
     # Public API — called by IntervalScheduler
     # ------------------------------------------------------------------
 
     async def __call__(self) -> None:
-        """Run the job: download today's videos for all channels, one at a time."""
+        """Run channels concurrently, with database leases preventing duplicate work."""
         log.info(f"DownloadTodayJob: starting for {len(self._channels)} channel(s)")
-        for url in self._channels:
-            await self._download_channel(url)
+        semaphore = asyncio.Semaphore(self._channel_concurrency)
+        await asyncio.gather(*(self._download_limited(url, semaphore) for url in dict.fromkeys(self._channels)))
         log.info("DownloadTodayJob: finished")
+
+    async def _download_limited(self, url: str, semaphore: asyncio.Semaphore) -> None:
+        async with semaphore:
+            await self._download_channel(url)
 
     # ------------------------------------------------------------------
     # Internal
@@ -73,6 +90,22 @@ class DownloadTodayJob:
 
     async def _download_channel(self, url: str) -> None:
         log.info(f"DownloadTodayJob: processing channel → {url}")
+        canonical = url.rstrip("/").split("?", 1)[0].lower()
+        channel_key = "channel:" + hashlib.sha256(canonical.encode()).hexdigest()
+        owner = uuid.uuid4().hex
+        if self._repository:
+            try:
+                claimed = await self._repository.claim(channel_key, owner, self._lease_seconds)
+            except Exception:
+                log.exception("DownloadTodayJob: could not claim channel %s", url)
+                return
+            if not claimed:
+                log.info("DownloadTodayJob: channel already claimed; skipping %s", url)
+                return
+        renew_task = (
+            asyncio.create_task(self._renew_leases(owner), name="download-lease-renewal")
+            if self._repository else None
+        )
         try:
             # downloadTodayVideos expects a Mapping[str, str] query dict
             query: multidict.MultiDict[str] = multidict.MultiDict({"url": url})
@@ -93,8 +126,35 @@ class DownloadTodayJob:
                     asyncio.run_coroutine_threadsafe(
                         self._repository.save_many([record]), loop
                     ).result()
+                    if outcome.get("status") != "in_progress":
+                        resource = f"video:{outcome['video_id']}"
+                        asyncio.run_coroutine_threadsafe(
+                            self._repository.release(resource, owner), loop
+                        ).result()
 
-                result = await self._downloader(query, on_outcome=persist_outcome)
+                def claim_video(video_id: str) -> bool:
+                    resource = f"video:{video_id}"
+                    return asyncio.run_coroutine_threadsafe(
+                        self._repository.claim(resource, owner, self._lease_seconds), loop
+                    ).result()
+
+                result = None
+                for attempt in range(self._max_retries + 1):
+                    result = await self._downloader(
+                        query, on_outcome=persist_outcome, on_candidate=claim_video
+                    )
+                    failures = [
+                        item for item in result.get("outcomes", [])
+                        if item.get("status") == "failed"
+                    ]
+                    if not failures or attempt >= self._max_retries:
+                        break
+                    delay = self._retry_backoff_seconds * (2 ** attempt)
+                    log.warning(
+                        "DownloadTodayJob: retrying %d failed video(s) from %s in %ss",
+                        len(failures), url, delay,
+                    )
+                    await asyncio.sleep(delay)
             else:
                 result = await self._downloader(query)
             log.info(
@@ -103,6 +163,25 @@ class DownloadTodayJob:
             )
         except Exception:
             log.exception(f"DownloadTodayJob: error processing {url} — skipping")
+        finally:
+            if renew_task:
+                renew_task.cancel()
+                try:
+                    await renew_task
+                except asyncio.CancelledError:
+                    pass
+            if self._repository:
+                await self._repository.release(channel_key, owner)
+
+    async def _renew_leases(self, owner: str) -> None:
+        while True:
+            await asyncio.sleep(max(10, self._lease_seconds // 3))
+            try:
+                await self._repository.renew(owner, self._lease_seconds)
+            except Exception:
+                # Keep trying while the download proceeds; lease expiry remains
+                # the recovery path if the database is unavailable for too long.
+                log.exception("DownloadTodayJob: failed to renew active lease")
 
 
 # ------------------------------------------------------------------
@@ -113,6 +192,10 @@ def make_download_today_job_from_config(
     config,
     repository: VideoRecordStore | None = None,
     downloader: DownloadToday = downloadTodayVideos,
+    channel_concurrency: int | None = None,
+    lease_seconds: int | None = None,
+    max_retries: int | None = None,
+    retry_backoff_seconds: int | None = None,
 ) -> DownloadTodayJob | None:
     """
     Read [scheduler] channels from config and return a DownloadTodayJob.
@@ -135,4 +218,28 @@ def make_download_today_job_from_config(
         return None
 
     log.info(f"DownloadTodayJob configured for channels: {urls}")
-    return DownloadTodayJob(channel_urls=urls, repository=repository, downloader=downloader)
+    concurrency = (
+        channel_concurrency
+        if channel_concurrency is not None
+        else config.getint("scheduler", "channel_concurrency", fallback=2)
+    )
+    lease = (
+        lease_seconds
+        if lease_seconds is not None
+        else config.getint("scheduler", "lease_seconds", fallback=300)
+    )
+    retries = (
+        max_retries
+        if max_retries is not None
+        else config.getint("scheduler", "max_retries", fallback=2)
+    )
+    retry_backoff = (
+        retry_backoff_seconds
+        if retry_backoff_seconds is not None
+        else config.getint("scheduler", "retry_backoff_seconds", fallback=15)
+    )
+    return DownloadTodayJob(
+        channel_urls=urls, repository=repository, downloader=downloader,
+        channel_concurrency=concurrency, lease_seconds=lease,
+        max_retries=retries, retry_backoff_seconds=retry_backoff,
+    )

@@ -391,6 +391,7 @@ def _build_today_options(
     finished_files: list[str],
     outcomes: Optional[list[dict[str, Any]]] = None,
     on_outcome=None,
+    on_candidate=None,
 ) -> tuple[str, dict[str, Any]]:
     outcomes = outcomes if outcomes is not None else []
 
@@ -434,6 +435,14 @@ def _build_today_options(
             })
             return f"Already downloaded (id={vid_id}), skipping"
         if vid_id:
+            if on_candidate is not None and not on_candidate(str(vid_id)):
+                _record_outcome({
+                    "video_id": str(vid_id), "title": info.get("title"),
+                    "channel": info.get("channel") or info.get("uploader"),
+                    "status": "skipped_unavailable",
+                    "reason": "Video is being processed by another scheduler run",
+                })
+                return f"Already being processed (id={vid_id}), skipping"
             active_video_id = str(vid_id)
             _record_outcome({
                 "video_id": str(vid_id), "title": info.get("title"),
@@ -514,10 +523,10 @@ def _build_today_options(
     return target_dir, opts
 
 
-def _extract_today_sync(url: str, on_outcome=None) -> tuple[str, list[str], list[dict[str, Any]]]:
+def _extract_today_sync(url: str, on_outcome=None, on_candidate=None) -> tuple[str, list[str], list[dict[str, Any]]]:
     finished_files: list[str] = []
     outcomes: list[dict[str, Any]] = []
-    target_dir, opts = _build_today_options(url, finished_files, outcomes, on_outcome)
+    target_dir, opts = _build_today_options(url, finished_files, outcomes, on_outcome, on_candidate)
     with YoutubeDL(opts) as ytdl:
         try:
             ytdl.extract_info(url, download=True)
@@ -541,7 +550,7 @@ def _extract_today_sync(url: str, on_outcome=None) -> tuple[str, list[str], list
     return target_dir, finished_files, outcomes
 
 
-async def downloadTodayVideos(query: Mapping[str, str], on_outcome=None) -> dict[str, Any]:
+async def downloadTodayVideos(query: Mapping[str, str], on_outcome=None, on_candidate=None) -> dict[str, Any]:
     """Download all of today's uploads (after local midnight) into download/<channel>_<date>."""
     rid = random.getrandbits(16)
     raw_url = query.get("url") or query.get("u")
@@ -557,7 +566,9 @@ async def downloadTodayVideos(query: Mapping[str, str], on_outcome=None) -> dict
     await _wait_for_pool_slot(rid)
     pool.add()
     try:
-        target_dir, files, outcomes = await asyncio.to_thread(_extract_today_sync, url, on_outcome)
+        target_dir, files, outcomes = await asyncio.to_thread(
+            _extract_today_sync, url, on_outcome, on_candidate
+        )
     finally:
         pool.remove()
 

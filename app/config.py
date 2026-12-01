@@ -22,6 +22,12 @@ config["scheduler"] = {
     "interval_hours": os.getenv("VROXY_SCHEDULER_INTERVAL_HOURS", "1"),
     # Newline-separated channel URLs to poll; leave empty to disable
     "channels": os.getenv("VROXY_SCHEDULER_CHANNELS", ""),
+    # Maximum channel scans running at once across this process.
+    "channel_concurrency": os.getenv("VROXY_SCHEDULER_CHANNEL_CONCURRENCY", "2"),
+    # Expiring cross-process ownership interval; active jobs renew it periodically.
+    "lease_seconds": os.getenv("VROXY_SCHEDULER_LEASE_SECONDS", "300"),
+    "max_retries": os.getenv("VROXY_SCHEDULER_MAX_RETRIES", "2"),
+    "retry_backoff_seconds": os.getenv("VROXY_SCHEDULER_RETRY_BACKOFF_SECONDS", "15"),
 }
 config["mysql"] = {
     "host": os.getenv("VROXY_MYSQL_HOST", "127.0.0.1"),

@@ -5,11 +5,13 @@ import asyncio
 from datetime import datetime, timezone
 from typing import Any, Mapping
 
-from sqlalchemy import and_, case, func, select
+from datetime import timedelta
+
+from sqlalchemy import and_, case, func, select, update
 from sqlalchemy.dialects.mysql import insert
 
 from app.database import Database
-from app.models import videos
+from app.models import download_leases, videos
 
 
 class VideoRepository:
@@ -18,6 +20,57 @@ class VideoRepository:
     def __init__(self, database: Database) -> None:
         self._database = database
         self._lock = asyncio.Lock()
+
+    async def claim(self, resource_key: str, owner: str, lease_seconds: int) -> bool:
+        """Atomically claim a channel/video lease across processes."""
+        return await asyncio.to_thread(self._claim_sync, resource_key, owner, lease_seconds)
+
+    def _claim_sync(self, resource_key: str, owner: str, lease_seconds: int) -> bool:
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        with self._database.engine.begin() as connection:
+            connection.execute(
+                insert(download_leases).values(
+                    resource_key=resource_key, owner=owner,
+                    lease_until=now, updated_at=now,
+                ).prefix_with("IGNORE")
+            )
+            row = connection.execute(
+                select(download_leases.c.owner, download_leases.c.lease_until)
+                .where(download_leases.c.resource_key == resource_key)
+                .with_for_update()
+            ).first()
+            if row is None or (row.owner != owner and row.lease_until > now):
+                return False
+            connection.execute(
+                update(download_leases).where(
+                    download_leases.c.resource_key == resource_key
+                ).values(owner=owner, lease_until=now + timedelta(seconds=lease_seconds), updated_at=now)
+            )
+            return True
+
+    async def renew(self, owner: str, lease_seconds: int) -> None:
+        await asyncio.to_thread(self._renew_sync, owner, lease_seconds)
+
+    def _renew_sync(self, owner: str, lease_seconds: int) -> None:
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        with self._database.engine.begin() as connection:
+            connection.execute(
+                update(download_leases).where(download_leases.c.owner == owner).values(
+                    lease_until=now + timedelta(seconds=lease_seconds), updated_at=now
+                )
+            )
+
+    async def release(self, resource_key: str, owner: str) -> None:
+        await asyncio.to_thread(self._release_sync, resource_key, owner)
+
+    def _release_sync(self, resource_key: str, owner: str) -> None:
+        with self._database.engine.begin() as connection:
+            connection.execute(
+                download_leases.delete().where(
+                    and_(download_leases.c.resource_key == resource_key,
+                         download_leases.c.owner == owner)
+                )
+            )
 
     async def save_many(self, records: list[Mapping[str, Any]]) -> None:
         if records:

@@ -37,3 +37,16 @@ videos = Table(
     mysql_engine="InnoDB",
     mysql_charset="utf8mb4",
 )
+
+# A single lease table coordinates both channels and individual video IDs across
+# all server processes. Expired rows are reclaimed in place.
+download_leases = Table(
+    "download_leases",
+    metadata,
+    Column("resource_key", String(512), primary_key=True),
+    Column("owner", String(64), nullable=False),
+    Column("lease_until", DateTime, nullable=False),
+    Column("updated_at", DateTime, nullable=False, default=_utc_now_naive),
+    mysql_engine="InnoDB",
+    mysql_charset="utf8mb4",
+)

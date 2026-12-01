@@ -21,6 +21,8 @@ python3 download.py "<URL1>" "<URL2>" "<URL3>" "<URL4>" "<URL5>"
 
 When the scheduler is enabled, Vroxy uses SQLAlchemy to create a `videos` table in the configured MySQL database and stores video IDs, titles, source URLs, download paths, enum status, skip reasons, and an `is_active` flag (true by default). `created_at` and `last_attempt_at` are stored in UTC; the `/videos` endpoint marks returned UTC timestamps with `Z`. Configure `VROXY_MYSQL_HOST`, `VROXY_MYSQL_PORT`, `VROXY_MYSQL_DATABASE`, `VROXY_MYSQL_USER`, and `VROXY_MYSQL_PASSWORD`. The database must already exist and the configured user needs permission to create tables and insert/update rows and apply additive schema changes.
 
+The scheduler creates a `download_leases` table and uses expiring MySQL claims for channels and video IDs. This prevents overlapping scheduler runs, including runs on separate server processes, from scanning the same channel or downloading the same video at once. Active workers renew their leases; after a process crash, another run can reclaim work when the lease expires. A channel already claimed by another worker is skipped for that scheduler tick. Channels run concurrently up to `channel_concurrency`; yt-dlp scans videos sequentially within each channel. Failed videos are retried during the run with exponential backoff. Configure `VROXY_SCHEDULER_CHANNEL_CONCURRENCY` (default `2`), `VROXY_SCHEDULER_LEASE_SECONDS` (default `300`), `VROXY_SCHEDULER_MAX_RETRIES` (default `2`), and `VROXY_SCHEDULER_RETRY_BACKOFF_SECONDS` (default `15`) or set the corresponding keys in `[scheduler]` in `settings.ini`.
+
 Database code is separated by responsibility: `app/database.py` owns the engine lifecycle and schema initialization, `app/models.py` defines the table and status enum, and `app/video_repository.py` handles record queries. The scheduler job depends on a small repository interface so downloader or persistence implementations can be substituted independently.
 
 Install dependencies with `python -m pip install -r requirements.txt`. The aiohttp requirement is kept current so pip can select compatible `frozenlist`, `multidict`, and `yarl` releases for newer Python versions.
@@ -52,6 +54,10 @@ Name | Purpose | Default
 `VROXY_WHITELIST` | Path to a whitelist file | No whitelist
 `VROXY_AUTH_TOKENS` | comma separated list of bearer tokens. Enables authorization. | Unauthorized access allowed
 `VROXY_DOWNLOAD_DIR` | Folder where `/download` and `download.py` save videos | `download_youtube`
+`VROXY_SCHEDULER_CHANNEL_CONCURRENCY` | Maximum number of scheduled channel scans running concurrently per server process | `2`
+`VROXY_SCHEDULER_LEASE_SECONDS` | Expiry interval for scheduler channel/video claims; active work renews claims | `300`
+`VROXY_SCHEDULER_MAX_RETRIES` | Maximum in-run retries for videos reported failed by yt-dlp | `2`
+`VROXY_SCHEDULER_RETRY_BACKOFF_SECONDS` | Initial delay before in-run retries; delay doubles each attempt | `15`
 
 ### Whitelist file
 
