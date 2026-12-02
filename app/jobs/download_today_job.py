@@ -80,6 +80,15 @@ class DownloadTodayJob:
         await asyncio.gather(*(self._download_limited(url, semaphore) for url in dict.fromkeys(self._channels)))
         log.info("DownloadTodayJob: finished")
 
+    async def run_channel(self, url: str) -> dict[str, Any]:
+        """Run the shared today-only channel flow and raise on channel/video failures.
+
+        Airflow uses this public entry point so its channel task executes the same
+        yt-dlp filtering, leases, persistence callbacks, and in-run retries as the
+        built-in interval scheduler.
+        """
+        return await self._download_channel(url, raise_errors=True)
+
     async def _download_limited(self, url: str, semaphore: asyncio.Semaphore) -> None:
         async with semaphore:
             await self._download_channel(url)
@@ -88,7 +97,9 @@ class DownloadTodayJob:
     # Internal
     # ------------------------------------------------------------------
 
-    async def _download_channel(self, url: str) -> None:
+    async def _download_channel(
+        self, url: str, *, raise_errors: bool = False
+    ) -> dict[str, Any]:
         log.info(f"DownloadTodayJob: processing channel → {url}")
         canonical = url.rstrip("/").split("?", 1)[0].lower()
         channel_key = "channel:" + hashlib.sha256(canonical.encode()).hexdigest()
@@ -98,10 +109,12 @@ class DownloadTodayJob:
                 claimed = await self._repository.claim(channel_key, owner, self._lease_seconds)
             except Exception:
                 log.exception("DownloadTodayJob: could not claim channel %s", url)
-                return
+                if raise_errors:
+                    raise
+                return {"url": url, "status": "failed", "reason": "Could not claim channel"}
             if not claimed:
                 log.info("DownloadTodayJob: channel already claimed; skipping %s", url)
-                return
+                return {"url": url, "status": "skipped", "reason": "Channel is already claimed"}
         renew_task = (
             asyncio.create_task(self._renew_leases(owner), name="download-lease-renewal")
             if self._repository else None
@@ -161,8 +174,25 @@ class DownloadTodayJob:
                 f"DownloadTodayJob: {result['count']} video(s) downloaded "
                 f"→ {result.get('download_dir', '')}"
             )
+            failures = [
+                outcome for outcome in result.get("outcomes", [])
+                if outcome.get("status") == "failed"
+            ]
+            if failures and raise_errors:
+                failed_ids = ", ".join(str(item.get("video_id")) for item in failures)
+                raise RuntimeError(f"Channel {url} has failed video(s): {failed_ids}")
+            return {
+                "url": url,
+                "status": "partial_failure" if failures else "completed",
+                "count": result.get("count", 0),
+                "download_dir": result.get("download_dir"),
+                "outcomes": result.get("outcomes", []),
+            }
         except Exception:
             log.exception(f"DownloadTodayJob: error processing {url} — skipping")
+            if raise_errors:
+                raise
+            return {"url": url, "status": "failed"}
         finally:
             if renew_task:
                 renew_task.cancel()

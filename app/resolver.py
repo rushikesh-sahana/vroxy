@@ -204,7 +204,8 @@ async def _run_ytdl(
         return await asyncio.to_thread(_extract_sync, url, ytdl_opts, download)
     except DownloadError as e:
         log.error(str(e))
-        raise Error400BadRequest
+        # Keep yt-dlp's actionable failure detail for Airflow status/retry logs.
+        raise Error400BadRequest(f"yt-dlp download failed: {e}") from e
     except Exception as e:
         log.debug("Unexpected error happened with YTDL")
         log.debug(str(e))
@@ -574,3 +575,70 @@ async def downloadTodayVideos(query: Mapping[str, str], on_outcome=None, on_cand
 
     log.info(f"[{rid}] Downloaded {len(files)} video(s) from today into {target_dir}")
     return {"url": url, "download_dir": target_dir, "count": len(files), "files": files, "outcomes": outcomes}
+
+
+def _discover_today_sync(channel_url: str) -> list[dict[str, Any]]:
+    """Extract metadata for today's channel uploads without downloading them."""
+    since = _local_midnight_timestamp()
+    timestamp_filter = match_filter_func(f"timestamp >=? {since}")
+    candidates: dict[str, dict[str, Any]] = {}
+
+    def _today_filter(info: dict[str, Any], incomplete: bool = False) -> Optional[str]:
+        rejection = timestamp_filter(info, incomplete=incomplete)
+        if rejection is not None:
+            return rejection
+        video_id = info.get("id")
+        if video_id:
+            candidates[str(video_id)] = {
+                "video_id": str(video_id),
+                "source_url": f"https://www.youtube.com/watch?v={str(video_id)}",
+                "title": info.get("title"),
+                "channel": info.get("channel") or info.get("uploader"),
+                "status": "pending",
+                "reason": None,
+                "download_path": None,
+                "file_size": None,
+            }
+        return None
+
+    options = {
+        "quiet": True,
+        "skip_download": True,
+        "noplaylist": False,
+        "match_filter": _today_filter,
+        "break_on_reject": True,
+        "lazy_playlist": True,
+        "ignoreerrors": True,
+    }
+    with YoutubeDL(options) as ytdl:
+        try:
+            ytdl.extract_info(channel_url, download=False)
+        except RejectedVideoReached:
+            # Channel videos are newest-first; the first old upload ends discovery.
+            pass
+    return list(candidates.values())
+
+
+async def discoverTodayVideos(channel_url: str) -> list[dict[str, Any]]:
+    """Return metadata for today's uploads using the scheduler's local-midnight rule."""
+    url = channel_url if re.match(r"^https?://", channel_url) else f"https://{channel_url}"
+    if domain_whitelist and not domain_whitelist.allows(url):
+        raise Error403Whitelist
+    return await asyncio.to_thread(_discover_today_sync, url)
+
+
+async def downloadTodayVideo(query: Mapping[str, str], channel_url: str) -> dict[str, Any]:
+    """Download one video into the same channel/date folder as downloadTodayVideos."""
+    rid = random.getrandbits(16)
+    raw_url = query.get("url") or query.get("u")
+    url, ytdl_opts, _, _ = _build_ytdl_options(raw_url, query, download=True)
+    _, outtmpl = _get_today_download_target(channel_url)
+    ytdl_opts["outtmpl"] = outtmpl.replace("%(title)s", "%(title).150B")
+    log.info(f"[{rid}] Downloading today's channel video {url} into {os.path.dirname(outtmpl)}")
+    info, filepath = await _run_ytdl(rid, url, ytdl_opts, download=True)
+    return {
+        "url": url,
+        "file": filepath,
+        "title": info.get("title"),
+        "id": info.get("id"),
+    }

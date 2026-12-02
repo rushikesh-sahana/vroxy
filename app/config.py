@@ -1,8 +1,8 @@
 
 
 from configparser import ConfigParser
-from os import path
 import os
+from pathlib import Path
 
 config = ConfigParser()
 config["server"] = {
@@ -30,13 +30,20 @@ config["scheduler"] = {
     "retry_backoff_seconds": os.getenv("VROXY_SCHEDULER_RETRY_BACKOFF_SECONDS", "15"),
 }
 config["mysql"] = {
+    "enabled": os.getenv("VROXY_MYSQL_ENABLED", "false"),
     "host": os.getenv("VROXY_MYSQL_HOST", "127.0.0.1"),
     "port": os.getenv("VROXY_MYSQL_PORT", "3306"),
     "database": os.getenv("VROXY_MYSQL_DATABASE", "vroxy"),
     "user": os.getenv("VROXY_MYSQL_USER", "root"),
     "password": os.getenv("VROXY_MYSQL_PASSWORD", "root"),
 }
-settings_file = path.join(os.getcwd(), "settings.ini")
-if path.isfile(settings_file):
+settings_file = os.getenv("VROXY_SETTINGS_FILE")
+if settings_file:
     config.read(settings_file)
-del settings_file
+else:
+    working_directory_settings = Path.cwd() / "settings.ini"
+    project_settings = Path(__file__).resolve().parent.parent / "settings.ini"
+    if working_directory_settings.is_file():
+        config.read(working_directory_settings)
+    elif project_settings.is_file():
+        config.read(project_settings)

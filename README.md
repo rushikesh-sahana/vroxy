@@ -27,7 +27,11 @@ Database code is separated by responsibility: `app/database.py` owns the engine 
 
 Install dependencies with `python -m pip install -r requirements.txt`. The aiohttp requirement is kept current so pip can select compatible `frozenlist`, `multidict`, and `yarl` releases for newer Python versions.
 
-Read the latest records from `GET /videos?limit=100`. Status values are `in_progress`, `downloaded`, `failed`, `already_downloaded`, `skipped_old`, and `skipped_unavailable`.
+Read the latest records from `GET /videos?limit=100`. Status values are `pending`, `in_progress`, `downloaded`, `failed`, `already_downloaded`, `skipped_old`, and `skipped_unavailable`.
+
+### Apache Airflow
+
+An optional Airflow DAG is available at [airflow/dags/vroxy_video_download_dag.py](airflow/dags/vroxy_video_download_dag.py). It discovers today's uploads per channel, then creates one mapped Airflow task per eligible video. A pool controls concurrent downloads, and Airflow retries failed videos individually. Statuses continue to be written to Vroxy's MySQL database. See [airflow/README.md](airflow/README.md) for worker configuration and pool setup. Disable Vroxy's built-in scheduler when Airflow owns the schedule.
 
 ### Optional parameters
 - `f`: Specific format id for the given url that is desired. This is something that is looked up ahead of time via manually checking --list-formats in ytdl.
@@ -58,6 +62,7 @@ Name | Purpose | Default
 `VROXY_SCHEDULER_LEASE_SECONDS` | Expiry interval for scheduler channel/video claims; active work renews claims | `300`
 `VROXY_SCHEDULER_MAX_RETRIES` | Maximum in-run retries for videos reported failed by yt-dlp | `2`
 `VROXY_SCHEDULER_RETRY_BACKOFF_SECONDS` | Initial delay before in-run retries; delay doubles each attempt | `15`
+`VROXY_MYSQL_ENABLED` | Connect Vroxy to its video database even when its built-in scheduler is disabled | `false`
 
 ### Whitelist file
 

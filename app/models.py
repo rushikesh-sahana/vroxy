@@ -3,9 +3,10 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, Column, DateTime, Enum, MetaData, String, Table, Text, text
+from sqlalchemy import BigInteger, Boolean, Column, DateTime, Enum, MetaData, String, Table, Text, text
 
 VIDEO_STATUSES = (
+    "pending",
     "in_progress",
     "downloaded",
     "failed",
@@ -29,6 +30,7 @@ videos = Table(
     Column("title", Text, nullable=True),
     Column("channel", String(255), nullable=True),
     Column("download_path", Text, nullable=True),
+    Column("file_size", BigInteger, nullable=True),
     Column("status", Enum(*VIDEO_STATUSES, name="video_download_status", native_enum=True), nullable=False),
     Column("reason", Text, nullable=True),
     Column("is_active", Boolean, nullable=False, default=True, server_default=text("1")),

@@ -194,18 +194,21 @@ _database: Database | None = None
 async def _on_startup(application: web.Application) -> None:
     global _scheduler, _video_repository, _database
     enabled = config.getboolean("scheduler", "enabled", fallback=False)
-    if not enabled:
-        log.info("Scheduler disabled (set [scheduler] enabled=true in settings.ini to enable)")
-        return
-
-    job = make_download_today_job_from_config(config)
-    if job is None:
+    mysql_enabled = config.getboolean("mysql", "enabled", fallback=False)
+    job = make_download_today_job_from_config(config) if enabled else None
+    if enabled and job is None:
         log.warning("Scheduler enabled but no channels configured — skipping")
+    if not enabled:
+        log.info("Scheduler disabled (Airflow or another external scheduler may own scheduling)")
+    if not mysql_enabled and (not enabled or job is None):
         return
 
     _database = Database()
     await _database.connect()
     _video_repository = VideoRepository(_database)
+    if not enabled or job is None:
+        return
+
     job = make_download_today_job_from_config(config, _video_repository)
 
     interval_hours = config.getfloat("scheduler", "interval_hours", fallback=1.0)

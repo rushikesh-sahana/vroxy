@@ -2,10 +2,8 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping
-
-from datetime import timedelta
 
 from sqlalchemy import and_, case, func, select, update
 from sqlalchemy.dialects.mysql import insert
@@ -20,6 +18,67 @@ class VideoRepository:
     def __init__(self, database: Database) -> None:
         self._database = database
         self._lock = asyncio.Lock()
+
+    def save_discovered_videos(self, records: list[Mapping[str, Any]]) -> None:
+        """Insert newly discovered videos without resetting an existing status."""
+        if not records:
+            return
+        statement = insert(videos).values(list(records))
+        statement = statement.on_duplicate_key_update(
+            source_url=statement.inserted.source_url,
+            title=func.coalesce(statement.inserted.title, videos.c.title),
+            channel=func.coalesce(statement.inserted.channel, videos.c.channel),
+        )
+        with self._database.engine.begin() as connection:
+            connection.execute(statement)
+
+    def get_downloadable_video_refs(
+        self, candidate_ids: list[str], channel_url: str
+    ) -> list[dict[str, str]]:
+        """Return only candidate videos still pending or failed in MySQL."""
+        if not candidate_ids:
+            return []
+        with self._database.engine.connect() as connection:
+            rows = connection.execute(
+                select(videos.c.video_id).where(
+                    and_(videos.c.video_id.in_(candidate_ids), videos.c.status.in_(("pending", "failed")))
+                )
+            ).scalars().all()
+        return [{"video_id": str(video_id), "channel_url": channel_url} for video_id in rows]
+
+    def get_video(self, video_id: str) -> dict[str, Any] | None:
+        with self._database.engine.connect() as connection:
+            row = connection.execute(
+                select(videos).where(videos.c.video_id == video_id)
+            ).mappings().first()
+        return dict(row) if row else None
+
+    def record_failure(self, video_id: str, reason: str) -> None:
+        """Persist a task-level failure without replacing a completed download."""
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        with self._database.engine.begin() as connection:
+            active_lease = connection.execute(
+                select(download_leases.c.lease_until).where(
+                    download_leases.c.resource_key == f"video:{video_id}"
+                ).with_for_update()
+            ).scalar_one_or_none()
+            if active_lease is not None and active_lease > now:
+                # Another worker still owns this video; don't overwrite its state.
+                return
+            connection.execute(
+                update(videos).where(
+                    and_(videos.c.video_id == video_id, videos.c.status != "downloaded")
+                ).values(status="failed", reason=reason, last_attempt_at=now)
+            )
+
+    def claim_sync(self, resource_key: str, owner: str, lease_seconds: int) -> bool:
+        return self._claim_sync(resource_key, owner, lease_seconds)
+
+    def release_sync(self, resource_key: str, owner: str) -> None:
+        self._release_sync(resource_key, owner)
+
+    def renew_sync(self, owner: str, lease_seconds: int) -> None:
+        self._renew_sync(owner, lease_seconds)
 
     async def claim(self, resource_key: str, owner: str, lease_seconds: int) -> bool:
         """Atomically claim a channel/video lease across processes."""
@@ -72,10 +131,50 @@ class VideoRepository:
                 )
             )
 
+    def recover_stale_in_progress(self, stale_after_seconds: int = 600) -> int:
+        """Mark interrupted work failed only after its distributed lease expires."""
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        stale_before = now - timedelta(seconds=max(60, stale_after_seconds))
+        recovered = 0
+        with self._database.engine.begin() as connection:
+            video_ids = connection.execute(
+                select(videos.c.video_id).where(
+                    and_(videos.c.status == "in_progress", videos.c.last_attempt_at < stale_before)
+                )
+            ).scalars().all()
+            for video_id in video_ids:
+                lease = connection.execute(
+                    select(download_leases.c.lease_until).where(
+                        download_leases.c.resource_key == f"video:{video_id}"
+                    )
+                ).scalar_one_or_none()
+                if lease is not None and lease > now:
+                    continue
+                result = connection.execute(
+                    update(videos).where(
+                        and_(
+                            videos.c.video_id == video_id,
+                            videos.c.status == "in_progress",
+                            videos.c.last_attempt_at < stale_before,
+                        )
+                    ).values(
+                        status="failed",
+                        reason="Download interrupted; retrying after expired lease",
+                        last_attempt_at=now,
+                    )
+                )
+                recovered += result.rowcount or 0
+        return recovered
+
     async def save_many(self, records: list[Mapping[str, Any]]) -> None:
         if records:
             async with self._lock:
                 await asyncio.to_thread(self._save_many_sync, records)
+
+    def save_many_sync(self, records: list[Mapping[str, Any]]) -> None:
+        """Persist records directly from a synchronous Airflow task process."""
+        if records:
+            self._save_many_sync(records)
 
     def _save_many_sync(self, records: list[Mapping[str, Any]]) -> None:
         statement = insert(videos).values(list(records))
@@ -84,6 +183,7 @@ class VideoRepository:
             title=func.coalesce(statement.inserted.title, videos.c.title),
             channel=func.coalesce(statement.inserted.channel, videos.c.channel),
             download_path=func.coalesce(statement.inserted.download_path, videos.c.download_path),
+            file_size=func.coalesce(statement.inserted.file_size, videos.c.file_size),
             status=case(
                 (
                     and_(
